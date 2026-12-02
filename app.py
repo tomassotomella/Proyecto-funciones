@@ -3,8 +3,8 @@ CloudGuard PyME: Predictor de Sobrecostos en la Nube.
 
 Aplicación interactiva en Streamlit para modelar, simular y visualizar el gasto
 acumulado en infraestructura cloud durante eventos de alto tráfico (CyberDay,
-Navidad, Black Friday), incorporando degradación por fallos de caché, tráfico
-malicioso de bots/scraping y latencia de desaprovisionamiento (cooldown).
+Navidad, Black Friday), combinando una componente lineal, una onda estacional
+trigonométrica y optimización de presupuesto mediante Hard Cap.
 """
 
 from __future__ import annotations
@@ -82,9 +82,6 @@ PRESETS: dict[str, dict[str, Any]] = {
         "B": 0.2618,
         "C": 0.0,
         "D": 4_500.0,
-        "gamma_bot": 1.20,
-        "alpha_cache": 1.15,
-        "tau": 4,
     },
     "Navidad / Black Friday (Alta Demanda)": {
         "moneda": "CLP ($)",
@@ -96,51 +93,17 @@ PRESETS: dict[str, dict[str, Any]] = {
         "B": 0.2618,
         "C": 0.0,
         "D": 6_800.0,
-        "gamma_bot": 1.35,
-        "alpha_cache": 1.25,
-        "tau": 6,
-    },
-    "Ataque de Bots / Scraping Severo": {
-        "moneda": "CLP ($)",
-        "horizonte": 120,
-        "crb": 1_500_000.0,
-        "b": 4_500.0,
-        "m": 115.0,
-        "A": 4_200.0,
-        "B": 0.3142,
-        "C": 0.0,
-        "D": 5_200.0,
-        "gamma_bot": 1.85,
-        "alpha_cache": 1.30,
-        "tau": 6,
-    },
-    "Degradación Crítica de Caché": {
-        "moneda": "CLP ($)",
-        "horizonte": 120,
-        "crb": 1_500_000.0,
-        "b": 4_500.0,
-        "m": 140.0,
-        "A": 3_000.0,
-        "B": 0.2618,
-        "C": 0.0,
-        "D": 4_000.0,
-        "gamma_bot": 1.15,
-        "alpha_cache": 1.75,
-        "tau": 5,
     },
     "Operación Controlada (Sin Sobrecosto)": {
         "moneda": "CLP ($)",
         "horizonte": 96,
         "crb": 1_800_000.0,
-        "b": 3_200.0,
-        "m": 75.0,
+        "b": 2_800.0,
+        "m": 70.0,
         "A": 2_200.0,
         "B": 0.2618,
         "C": 0.0,
-        "D": 2_800.0,
-        "gamma_bot": 1.00,
-        "alpha_cache": 1.00,
-        "tau": 2,
+        "D": 2_600.0,
     },
 }
 
@@ -148,11 +111,6 @@ MONEDAS: dict[str, dict[str, Any]] = {
     "CLP ($)": {"simbolo": "$", "sufijo": "CLP", "decimales": 0},
     "USD (US$)": {"simbolo": "US$", "sufijo": "USD", "decimales": 2},
 }
-
-MODOS_COOLDOWN: tuple[str, str] = (
-    "Retención horaria de instancias (τ) + extensión post-evento",
-    "Suma acumulada directa de C(t) + extensión post-evento (T + τ)",
-)
 
 COLORES_ALERTA: dict[str, str] = {
     "🟢 Verde (<50%)": "#d4edda",
@@ -174,7 +132,6 @@ COLUMNAS_MONEDA: tuple[str, ...] = (
     "Base f(t)",
     "Estacional g(t)",
     "Integrado C(t)",
-    "Efectivo C ef(t)",
     "Acumulado F(t)",
 )
 
@@ -184,21 +141,9 @@ CLAVES_MONETARIAS: tuple[str, ...] = ("crb", "b", "m", "A", "D")
 # ---------------------------------------------------------------------------
 # Funciones puras de modelamiento matemático
 # ---------------------------------------------------------------------------
-def f_lineal_base(t: np.ndarray, m: float, b: float) -> np.ndarray:
-    """Modelo lineal base de costo operacional sin penalización de caché: f_base(t) = m*t + b."""
+def f_lineal(t: np.ndarray, m: float, b: float) -> np.ndarray:
+    """Función lineal de costo operacional base: f(t) = m * t + b."""
     return m * t + b
-
-
-def f_lineal(t: np.ndarray, m: float, b: float, alpha_cache: float = 1.0) -> np.ndarray:
-    """Costo base lineal ajustado por falla de caché: f(t) = (alpha_cache * m * t) + b."""
-    return (alpha_cache * m * t) + b
-
-
-def g_trigonometrica_base(
-    t: np.ndarray, A: float, B: float, C: float = 0.0, D: float = 0.0
-) -> np.ndarray:
-    """Función trigonométrica estacional base: g_base(t) = A * sin(B * t + C) + D."""
-    return A * np.sin(B * t + C) + D
 
 
 def g_trigonometrica(
@@ -207,14 +152,13 @@ def g_trigonometrica(
     B: float,
     C: float = 0.0,
     D: float = 0.0,
-    gamma_bot: float = 1.0,
 ) -> np.ndarray:
-    """Costo trigonométrico estacional ajustado por tráfico de bots: g(t) = gamma_bot * A * sin(B * t + C) + D."""
-    return gamma_bot * A * np.sin(B * t + C) + D
+    """Función trigonométrica estacional: g(t) = A * sin(B * t + C) + D."""
+    return A * np.sin(B * t + C) + D
 
 
 def c_instantaneo(f_t: np.ndarray, g_t: np.ndarray) -> np.ndarray:
-    """Suma integrada de costos instantáneos: C(t) = f(t) + g(t)."""
+    """Suma integrada de costos instantáneos por hora: C(t) = f(t) + g(t)."""
     return f_t + g_t
 
 
@@ -224,44 +168,14 @@ def calcular_trafico_proyectado(
     B: float,
     C: float,
     D: float,
-    gamma_bot: float,
-    alpha_cache: float,
 ) -> np.ndarray:
     """Estima usuarios concurrentes por hora de forma coherente y escalada a la onda estacional."""
     referencia = max(abs(D), 1.0) if D > 0 else max(abs(A), 1.0)
     base_usuarios = 1000.0
-    componente_estacional = base_usuarios * gamma_bot * (A / referencia) * np.sin(B * t + C)
-    tendencia_crecimiento = 8.0 * alpha_cache * t
+    componente_estacional = base_usuarios * (A / referencia) * np.sin(B * t + C)
+    tendencia_crecimiento = 8.0 * t
     usuarios = base_usuarios + componente_estacional + tendencia_crecimiento
     return np.maximum(0, np.round(usuarios)).astype(int)
-
-
-def calcular_gasto_acumulado(
-    t: np.ndarray,
-    f_t: np.ndarray,
-    g_t: np.ndarray,
-    c_t: np.ndarray,
-    tau: int,
-    modo_tau: str,
-) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Calcula el gasto acumulado F(t) mediante np.cumsum considerando la latencia tau de cooldown.
-
-    En el modo de retención horaria, las instancias escaladas en picos estacionales permanecen
-    activas durante tau horas adicionales antes de liberarse. En el modo directo, se integra
-    estrictamente C(t) sobre el horizonte extendido T + tau.
-    """
-    if modo_tau == MODOS_COOLDOWN[0] and tau > 0:
-        g_retenido = np.array(
-            [np.max(g_t[max(0, idx - tau) : idx + 1]) for idx in range(len(t))],
-            dtype=float,
-        )
-        c_efectivo = np.maximum(0.0, f_t + g_retenido)
-    else:
-        c_efectivo = np.maximum(0.0, c_t)
-
-    f_acumulado = np.cumsum(c_efectivo)
-    return f_acumulado, c_efectivo
 
 
 def determinar_t_critico(t: np.ndarray, f_acumulado: np.ndarray, crb: float) -> dict[str, Any]:
@@ -344,48 +258,44 @@ def formatear_tiempo_calendario(horas: float) -> str:
 
 
 def calcular_curva_hard_cap(
-    c_efectivo: np.ndarray,
     c_t: np.ndarray,
     crb: float,
 ) -> dict[str, Any]:
     """
-    Calcula el techo horario C_cap y la función por tramos C_opt(t) = min(C(t), C_cap).
+    Calcula el techo horario C cap y la función por tramos C opt(t) = min(C(t), C cap).
 
     Cuando el gasto acumulado supera el presupuesto CRB, determina mediante búsqueda
-    binaria el límite horario máximo C_cap tal que la suma acumulada F_opt(t) con
-    cooldown (tau) cierre <= CRB.
+    binaria el límite horario máximo C cap tal que la suma acumulada F opt(t) cierre <= CRB.
     """
-    f_opt_acum = np.cumsum(c_efectivo)
+    c_pos = np.maximum(0.0, c_t)
+    f_opt_acum = np.cumsum(c_pos)
     gasto_total = float(f_opt_acum[-1]) if len(f_opt_acum) > 0 else 0.0
-    if crb <= 0 or gasto_total <= crb or float(np.max(c_efectivo)) <= 0:
+    if crb <= 0 or gasto_total <= crb or float(np.max(c_pos)) <= 0:
         return {
             "activo": False,
             "c_cap": None,
-            "c_opt_efectivo": c_efectivo.copy(),
             "c_opt_inst": c_t.copy(),
             "f_opt_acumulado": f_opt_acum,
             "ahorro_total": 0.0,
         }
 
     lo = 0.0
-    hi = float(np.max(c_efectivo))
+    hi = float(np.max(c_pos))
     for _ in range(60):
         mid = (lo + hi) / 2.0
-        if float(np.cumsum(np.minimum(c_efectivo, mid))[-1]) <= crb:
+        if float(np.cumsum(np.minimum(c_pos, mid))[-1]) <= crb:
             lo = mid
         else:
             hi = mid
 
     c_cap = float(lo)
-    c_opt_efectivo = np.minimum(c_efectivo, c_cap)
-    c_opt_inst = np.minimum(c_t, c_cap)
-    f_opt_acumulado = np.cumsum(c_opt_efectivo)
+    c_opt_inst = np.minimum(c_pos, c_cap)
+    f_opt_acumulado = np.cumsum(c_opt_inst)
     ahorro_total = max(0.0, gasto_total - float(f_opt_acumulado[-1]))
 
     return {
         "activo": True,
         "c_cap": c_cap,
-        "c_opt_efectivo": c_opt_efectivo,
         "c_opt_inst": c_opt_inst,
         "f_opt_acumulado": f_opt_acumulado,
         "ahorro_total": ahorro_total,
@@ -401,34 +311,22 @@ def ejecutar_simulacion(
     B: float,
     C: float,
     D: float,
-    gamma_bot: float,
-    alpha_cache: float,
-    tau: int,
-    modo_tau: str,
 ) -> dict[str, Any]:
     """Ejecuta la simulación completa del modelo FinOps y construye el DataFrame de resultados."""
-    total_horas = int(horizonte_horas) + int(tau)
+    total_horas = int(horizonte_horas)
     t = np.arange(1, total_horas + 1, dtype=float)
 
-    # Escenario con factores externos (Pauta Pregunta 5)
-    f_t = f_lineal(t, m=m, b=b, alpha_cache=alpha_cache)
-    g_t = g_trigonometrica(t, A=A, B=B, C=C, D=D, gamma_bot=gamma_bot)
+    f_t = f_lineal(t, m=m, b=b)
+    g_t = g_trigonometrica(t, A=A, B=B, C=C, D=D)
     c_t = c_instantaneo(f_t, g_t)
-    f_acumulado, c_efectivo = calcular_gasto_acumulado(
-        t=t, f_t=f_t, g_t=g_t, c_t=c_t, tau=tau, modo_tau=modo_tau
-    )
-    hard_cap = calcular_curva_hard_cap(c_efectivo=c_efectivo, c_t=c_t, crb=crb)
+    f_acumulado = np.cumsum(np.maximum(0.0, c_t))
+    hard_cap = calcular_curva_hard_cap(c_t=c_t, crb=crb)
 
-    # Escenario ideal sin fricciones externas (gamma_bot=1, alpha_cache=1, tau=0)
-    t_base = np.arange(1, int(horizonte_horas) + 1, dtype=float)
-    f_base_t = f_lineal_base(t_base, m=m, b=b)
-    g_base_t = g_trigonometrica_base(t_base, A=A, B=B, C=C, D=D)
-    c_base_t = c_instantaneo(f_base_t, g_base_t)
-    f_acumulado_base = np.cumsum(np.maximum(0.0, c_base_t))
+    pico_idx = int(np.argmax(c_t))
+    pico_valor = float(c_t[pico_idx])
+    pico_hora = int(t[pico_idx])
 
-    trafico = calcular_trafico_proyectado(
-        t=t, A=A, B=B, C=C, D=D, gamma_bot=gamma_bot, alpha_cache=alpha_cache
-    )
+    trafico = calcular_trafico_proyectado(t=t, A=A, B=B, C=C, D=D)
     porcentaje_crb = (f_acumulado / crb) * 100.0 if crb > 0 else np.zeros_like(f_acumulado)
     estados = [clasificar_estado_alerta(pct) for pct in porcentaje_crb]
 
@@ -439,57 +337,50 @@ def ejecutar_simulacion(
             COLUMNAS_MONEDA[0]: np.round(f_t, 2),
             COLUMNAS_MONEDA[1]: np.round(g_t, 2),
             COLUMNAS_MONEDA[2]: np.round(c_t, 2),
-            COLUMNAS_MONEDA[3]: np.round(c_efectivo, 2),
-            COLUMNAS_MONEDA[4]: np.round(f_acumulado, 2),
+            COLUMNAS_MONEDA[3]: np.round(f_acumulado, 2),
             "Alerta": estados,
         }
     )
 
     critico = determinar_t_critico(t=t, f_acumulado=f_acumulado, crb=crb)
-    critico_base = determinar_t_critico(t=t_base, f_acumulado=f_acumulado_base, crb=crb)
 
     return {
         "t": t,
-        "t_base": t_base,
         "f_t": f_t,
         "g_t": g_t,
         "c_t": c_t,
-        "c_efectivo": c_efectivo,
         "f_acumulado": f_acumulado,
-        "f_acumulado_base": f_acumulado_base,
         "hard_cap": hard_cap,
+        "pico_valor": pico_valor,
+        "pico_hora": pico_hora,
         "trafico": trafico,
         "porcentaje_crb": porcentaje_crb,
         "df": df_simulacion,
         "critico": critico,
-        "critico_base": critico_base,
         "total_horas": total_horas,
     }
 
 
 def aplicar_hard_cap_en_simulacion(sim: dict[str, Any], crb: float) -> dict[str, Any]:
-    """Retorna una vista de la simulación aplicando el límite horario C cap."""
+    """Retorna una vista de la simulación aplicando el techo horario máximo."""
     hard_cap = sim["hard_cap"]
     if not hard_cap["activo"]:
         return sim
 
     f_opt = hard_cap["f_opt_acumulado"]
     c_inst_opt = hard_cap["c_opt_inst"]
-    c_ef_opt = hard_cap["c_opt_efectivo"]
     porcentaje_crb = (f_opt / crb) * 100.0 if crb > 0 else np.zeros_like(f_opt)
     estados = [clasificar_estado_alerta(pct) for pct in porcentaje_crb]
 
     df_opt = sim["df"].copy()
     df_opt[COLUMNAS_MONEDA[2]] = np.round(c_inst_opt, 2)
-    df_opt[COLUMNAS_MONEDA[3]] = np.round(c_ef_opt, 2)
-    df_opt[COLUMNAS_MONEDA[4]] = np.round(f_opt, 2)
+    df_opt[COLUMNAS_MONEDA[3]] = np.round(f_opt, 2)
     df_opt["Alerta"] = estados
 
     return {
         **sim,
         "c_t": c_inst_opt,
         "c_t_sin_cap": sim["c_t"],
-        "c_efectivo": c_ef_opt,
         "f_acumulado": f_opt,
         "f_acumulado_sin_cap": sim["f_acumulado"],
         "porcentaje_crb": porcentaje_crb,
@@ -521,15 +412,11 @@ def _configurar_ejes_limpios(ax: plt.Axes, simbolo: str) -> None:
 def generar_grafico_acumulado(
     sim: dict[str, Any],
     crb: float,
-    horizonte_horas: int,
-    tau: int,
     moneda_cfg: dict[str, Any],
 ) -> plt.Figure:
-    """Genera el gráfico principal de Costo Acumulado F(t), Hard Cap F_opt(t), CRB y semáforo."""
+    """Genera el gráfico principal de Costo Acumulado F(t), Hard Cap F opt(t), CRB y semáforo."""
     t = sim["t"]
-    t_base = sim["t_base"]
     f_acumulado = sim.get("f_acumulado_sin_cap", sim["f_acumulado"])
-    f_acumulado_base = sim["f_acumulado_base"]
     hard_cap = sim["hard_cap"]
     critico = sim.get("critico_sin_cap", sim["critico"])
     cap_aplicado = bool(sim.get("cap_aplicado", False))
@@ -555,27 +442,7 @@ def generar_grafico_acumulado(
         if y1 > y0:
             ax.axhspan(y0, y1, color=color, alpha=alpha)
 
-    # Ventana de cooldown post-evento
-    if tau > 0:
-        ax.axvspan(
-            horizonte_horas,
-            horizonte_horas + tau,
-            color="#64748b",
-            alpha=0.14,
-            label=f"Cooldown ({tau} h)",
-        )
-        ax.axvline(horizonte_horas, color="#64748b", linestyle=":", linewidth=1.2)
-
-    # Curvas acumuladas
-    ax.plot(
-        t_base,
-        f_acumulado_base,
-        color="#64748b",
-        linestyle="--",
-        linewidth=1.6,
-        alpha=0.85,
-        label="Base ideal (sin Pauta 5)",
-    )
+    # Curva acumulada principal
     ax.plot(
         t,
         f_acumulado,
@@ -677,11 +544,9 @@ def generar_grafico_acumulado(
 
 def generar_grafico_descomposicion(
     sim: dict[str, Any],
-    horizonte_horas: int,
-    tau: int,
     moneda_cfg: dict[str, Any],
 ) -> plt.Figure:
-    """Genera el gráfico de descomposición horaria: f(t), g(t), C(t) y techo Hard Cap C cap."""
+    """Genera el gráfico de descomposición horaria: f(t), g(t), C(t) y techo Hard Cap."""
     t = sim["t"]
     f_t = sim["f_t"]
     g_t = sim["g_t"]
@@ -700,7 +565,7 @@ def generar_grafico_descomposicion(
         color="#0284C7",
         linestyle="-.",
         linewidth=1.8,
-        label=r"Costo Base Lineal $f(t) = (\alpha \cdot m \cdot t) + b$",
+        label=r"Costo Base Lineal $f(t) = m \cdot t + b$",
     )
     ax.plot(
         t,
@@ -708,7 +573,7 @@ def generar_grafico_descomposicion(
         color="#ea580c",
         linestyle=":",
         linewidth=1.9,
-        label=r"Costo Estacional $g(t) = \gamma \cdot A \cdot \sin(B \cdot t + C) + D$",
+        label=r"Costo Estacional $g(t) = A \cdot \sin(B \cdot t + C) + D$",
     )
     ax.plot(
         t,
@@ -748,10 +613,6 @@ def generar_grafico_descomposicion(
             interpolate=True,
             label="Demanda Recortada por Hard Cap",
         )
-
-    if tau > 0:
-        ax.axvspan(horizonte_horas, horizonte_horas + tau, color="#64748b", alpha=0.14)
-        ax.axvline(horizonte_horas, color="#64748b", linestyle=":", linewidth=1.2)
 
     ax.set_xlabel("Tiempo transcurrido t (horas)", fontsize=10, fontweight="bold", color="#1e293b")
     ax.set_ylabel("Costo Horario", fontsize=10, fontweight="bold", color="#1e293b")
@@ -906,7 +767,6 @@ def generar_recomendacion_finops(
     gasto_final: float,
     crb: float,
     duracion_horas: int,
-    tau: int,
     moneda_cfg: dict[str, Any],
     c_cap: float | None = None,
     pico_horario: float | None = None,
@@ -916,12 +776,11 @@ def generar_recomendacion_finops(
     dec = int(moneda_cfg["decimales"])
     sufijo = moneda_cfg["sufijo"]
     simbolo_md = simbolo.replace("$", r"\$")
-    sufijo_tau = f" (+{tau} h de cooldown)" if tau > 0 else ""
 
     if gasto_final > crb and gasto_final > 0:
         porcentaje_permitido = (crb / gasto_final) * 100.0
         exceso = gasto_final - crb
-        c_cap_val = c_cap if c_cap is not None else (crb / max(duracion_horas + tau, 1))
+        c_cap_val = c_cap if c_cap is not None else (crb / max(duracion_horas, 1))
         pct_pico = (
             (c_cap_val / pico_horario) * 100.0
             if (pico_horario is not None and pico_horario > 0)
@@ -932,7 +791,7 @@ def generar_recomendacion_finops(
         c_cap_txt = f"{simbolo_md}{c_cap_val:,.{dec}f} {sufijo}/h"
         exceso_txt = f"+{simbolo_md}{exceso:,.{dec}f} {sufijo}"
         mensaje = (
-            f"💡 **Acción FinOps Recomendada:** Para cubrir las {duracion_horas} horas{sufijo_tau} "
+            f"💡 **Acción FinOps Recomendada:** Para cubrir las {duracion_horas} horas "
             f"sin exceder tu CRB de {crb_txt}, fija un techo máximo (Hard Cap) de **{c_cap_txt}** "
             f"(equivalente al **{pct_pico:.0f}%** del pico máximo horario proyectado), o aprueba "
             f"una ampliación presupuestaria de **{exceso_txt}**."
@@ -953,7 +812,7 @@ def generar_recomendacion_finops(
     mensaje = (
         f"✅ **Acción FinOps Recomendada:** Dispones de un margen presupuestario de "
         f"**{margen_txt}** ({margen_pct:.1f}% del CRB libre). La capacidad proyectada es "
-        f"sostenible para todo el horizonte de {duracion_horas} horas{sufijo_tau} del evento."
+        f"sostenible para todo el horizonte de {duracion_horas} horas del evento."
     )
     return {
         "excede": False,
@@ -988,8 +847,6 @@ def generar_reporte_pdf(
         fig_acum = generar_grafico_acumulado(
             sim=sim,
             crb=crb,
-            horizonte_horas=int(params["horizonte"]),
-            tau=int(params["tau"]),
             moneda_cfg=moneda_cfg,
         )
 
@@ -1038,7 +895,7 @@ def generar_reporte_pdf(
     ax.text(
         0.06,
         0.922,
-        f"Escenario: {params['escenario']}   |   Horizonte: {params['horizonte']} h (+{params['tau']} h cooldown)   |   Fecha: {fecha_str}",
+        f"Escenario: {params['escenario']}   |   Horizonte: {params['horizonte']} horas   |   Fecha: {fecha_str}",
         fontsize=8.3,
         color="#DBEAFE",
         va="center",
@@ -1166,6 +1023,9 @@ def generar_reporte_pdf(
         if c_cap_val is not None
         else "No requerido"
     )
+    periodo_ciclo = (2.0 * np.pi) / max(float(params["B"]), 0.01)
+    pico_val = float(sim["pico_valor"])
+    pico_hr = int(sim["pico_hora"])
     col_a = (
         f"• Presupuesto (CRB): {formatear_moneda(params['crb'], moneda_cfg)}\n"
         f"• Costo Fijo Base (b): {formatear_moneda(params['b'], moneda_cfg)}\n"
@@ -1179,9 +1039,9 @@ def generar_reporte_pdf(
         f"• Desfase Horario (C): {params['C']:.2f} rad"
     )
     col_c = (
-        f"• Factor Bots (γ): {params['gamma_bot']:.2f}x\n"
-        f"• Factor Caché (α): {params['alpha_cache']:.2f}x\n"
-        f"• Cooldown (τ): {params['tau']} horas\n"
+        f"• Horizonte (T): {params['horizonte']} horas\n"
+        f"• Periodo del ciclo: {periodo_ciclo:.1f} horas\n"
+        f"• Pico Horario Máx.: {formatear_moneda(pico_val, moneda_cfg)}/h (t={pico_hr})\n"
         f"• Techo Hard Cap: {c_cap_txt}"
     )
     for x_col, txt_col in ((0.055, col_a), (0.365, col_b), (0.680, col_c)):
@@ -1407,38 +1267,7 @@ def main() -> None:
                 help="Mueve la hora del día en que ocurre el pico de tráfico.",
             )
 
-        with st.expander("3. Riesgos Operacionales (γ, α, τ)", expanded=False):
-            gamma_bot = st.slider(
-                "Tráfico de Bots / Scraping (γ)",
-                min_value=1.00,
-                max_value=3.00,
-                step=0.05,
-                key="gamma_bot",
-                help="1.00x = sin bots; 1.20x = +20% de carga extra por tráfico automatizado.",
-            )
-            alpha_cache = st.slider(
-                "Fallas de Caché / Cache Miss (α)",
-                min_value=1.00,
-                max_value=2.50,
-                step=0.05,
-                key="alpha_cache",
-                help="1.00x = caché óptima; valores mayores aumentan el cómputo necesario.",
-            )
-            tau = st.slider(
-                "Retardo de Apagado Post-Pico (τ, horas)",
-                min_value=0,
-                max_value=24,
-                step=1,
-                key="tau",
-                help="Horas extra en que los servidores siguen cobrando antes de apagarse (cooldown).",
-            )
-            modo_tau = st.selectbox(
-                "Criterio de retención (τ)",
-                options=list(MODOS_COOLDOWN),
-                index=0,
-            )
-
-        with st.expander("4. Calibrar con tus Datos (CSV / Excel)", expanded=False):
+        with st.expander("3. Calibrar con tus Datos (CSV / Excel)", expanded=False):
             st.caption("Sube un historial de costos por hora para ajustar automáticamente A, B y D.")
             st.download_button(
                 label="⬇️ Descargar plantilla CSV de ejemplo",
@@ -1506,10 +1335,6 @@ def main() -> None:
         B=B,
         C=C,
         D=D,
-        gamma_bot=gamma_bot,
-        alpha_cache=alpha_cache,
-        tau=tau,
-        modo_tau=modo_tau,
     )
 
     hard_cap_disponible = bool(sim_base["hard_cap"]["activo"])
@@ -1518,8 +1343,8 @@ def main() -> None:
 
     critico = sim["critico"]
     f_acum_final = float(sim["f_acumulado"][-1])
-    f_acum_base_final = float(sim["f_acumulado_base"][-1])
-    sobrecosto_externo = f_acum_final - f_acum_base_final
+    pico_valor = float(sim["pico_valor"])
+    pico_hora = int(sim["pico_hora"])
     delta_crb = f_acum_final - crb
     porcentaje_final = (f_acum_final / crb) * 100.0 if crb > 0 else 0.0
     dec = int(moneda_cfg["decimales"])
@@ -1533,7 +1358,7 @@ def main() -> None:
     )
     with st.expander("ℹ️ ¿Cómo usar este simulador?", expanded=False):
         st.markdown(
-            "1. **Configura tu evento** en el panel izquierdo: define tu presupuesto (**CRB**) y escenario (o sube un archivo CSV/Excel en la sección 4).\n"
+            "1. **Configura tu evento** en el panel izquierdo: define tu presupuesto (**CRB**) y escenario (o sube un archivo CSV/Excel en la sección 3).\n"
             "2. **Revisa la alerta de riesgo:** si la curva azul cruza la línea roja punteada, el indicador **Agotamiento (t crítico)** señala la hora exacta en que se termina el dinero.\n"
             "3. **Aplica el límite recomendado:** presiona **🛡️ Aplicar techo máximo sugerido** para simular el tope máximo horario de servidores y descarga tu **Reporte PDF** ejecutivo."
         )
@@ -1607,23 +1432,21 @@ def main() -> None:
                 delta_color="off",
             )
         else:
-            signo_ext = "+" if sobrecosto_externo >= 0 else "-"
             st.metric(
-                label="Impacto Riesgos Ext.",
-                value=f"{signo_ext}{formatear_moneda(abs(sobrecosto_externo), moneda_cfg, con_sufijo=False)}",
-                delta=f"Bots {gamma_bot:.2f}x · Caché {alpha_cache:.2f}x · τ={tau}h",
+                label="Pico Horario Máximo",
+                value=f"{formatear_moneda(pico_valor, moneda_cfg, con_sufijo=False)}/h",
+                delta=f"Hora {pico_hora} ({formatear_tiempo_calendario(pico_hora)})",
                 delta_color="off",
             )
 
-    # --- Recomendación Prescriptiva FinOps + Botón Aplicar límite C cap ---
+    # --- Recomendación Prescriptiva FinOps + Botón Aplicar techo máximo sugerido ---
     recomendacion = generar_recomendacion_finops(
         gasto_final=float(sim_base["f_acumulado"][-1]),
         crb=crb,
         duracion_horas=horizonte_horas,
-        tau=tau,
         moneda_cfg=moneda_cfg,
         c_cap=sim_base["hard_cap"]["c_cap"],
-        pico_horario=float(np.max(sim_base["c_efectivo"])),
+        pico_horario=float(sim_base["pico_valor"]),
     )
     recomendacion_pdf = recomendacion
     if hard_cap_disponible:
@@ -1677,8 +1500,6 @@ def main() -> None:
         fig_acum = generar_grafico_acumulado(
             sim=sim,
             crb=crb,
-            horizonte_horas=horizonte_horas,
-            tau=tau,
             moneda_cfg=moneda_cfg,
         )
         st.pyplot(fig_acum, width="stretch")
@@ -1691,8 +1512,6 @@ def main() -> None:
         )
         fig_desc = generar_grafico_descomposicion(
             sim=sim,
-            horizonte_horas=horizonte_horas,
-            tau=tau,
             moneda_cfg=moneda_cfg,
         )
         st.pyplot(fig_desc, width="stretch")
@@ -1701,18 +1520,18 @@ def main() -> None:
         with st.expander("📐 Detalle Matemático del Modelo (f(t), g(t), C(t) y F(t))", expanded=False):
             eq_col1, eq_col2 = st.columns(2)
             with eq_col1:
-                st.caption("Tendencia lineal de costo base más crecimiento operacional:")
-                st.latex(rf"f(t) = ({alpha_cache:.2f} \cdot {m:,.2f} \cdot t) + {b:,.2f}")
-                st.caption("Onda trigonométrica de demanda diaria amplificada por bots:")
+                st.caption("Tendencia lineal de costo base más crecimiento por hora:")
+                st.latex(rf"f(t) = {m:,.2f} \cdot t + {b:,.2f}")
+                st.caption("Onda trigonométrica estacional de demanda diaria:")
                 st.latex(
-                    rf"g(t) = {gamma_bot:.2f} \cdot {A:,.2f} \cdot \sin({B:.4f} \cdot t + {C:.2f}) + {D:,.2f}"
+                    rf"g(t) = {A:,.2f} \cdot \sin({B:.4f} \cdot t + {C:.2f}) + {D:,.2f}"
                 )
             with eq_col2:
                 st.caption("Costo instantáneo por hora (suma de funciones):")
                 st.latex(r"C(t) = f(t) + g(t)")
-                st.caption("Factura acumulada considerando latencia de apagado:")
+                st.caption("Gasto acumulado total hasta la hora t:")
                 st.latex(
-                    rf"F(t) = \sum_{{k=1}}^{{t}} C_{{\text{{ef}}}}(k), \quad t \in [1, {horizonte_horas + tau}\text{{ h}}]"
+                    rf"F(t) = \sum_{{k=1}}^{{t}} C(k), \quad t \in [1, {horizonte_horas}\text{{ h}}]"
                 )
 
             if sim["hard_cap"]["activo"]:
@@ -1726,8 +1545,7 @@ def main() -> None:
     # --- Tabla de Simulación Hora a Hora ---
     st.subheader("📊 Simulación Detallada Hora a Hora")
     st.caption(
-        "Base f(t) + Estacional g(t) = Integrado C(t) · Efectivo C ef(t) incluye retardo de apagado · "
-        "Acumulado F(t) es el total gastado hasta esa hora."
+        "Base f(t) + Estacional g(t) = Integrado C(t) → Acumulado F(t) es el total acumulado hasta esa hora."
     )
     df_sim = sim["df"]
 
@@ -1760,9 +1578,6 @@ def main() -> None:
             "B": B,
             "C": C,
             "D": D,
-            "gamma_bot": gamma_bot,
-            "alpha_cache": alpha_cache,
-            "tau": tau,
         }
         st.download_button(
             label="📄 Exportar Reporte PDF",
